@@ -1,0 +1,1031 @@
+// view — a small HTML template engine for Ferra.
+//
+// Syntax (Handlebars-flavoured, deliberately small):
+//
+//   {{ name }}            variable, HTML-escaped
+//   {{{ name }}}          variable, raw (unescaped)
+//   {{! comment }}        comment, renders nothing
+//   {{#if name}}..{{else}}..{{/if}}
+//                         conditional; truthy = present, non-empty,
+//                         and not "false" / "0"
+//   {{#each items}}..{{else}}..{{/each}}
+//                         loop over a list; inside, {{ this }} is a
+//                         scalar item, {{ field }} reads a row field,
+//                         {{ @index }} / {{ @first }} / {{ @last }}
+//                         describe the position; {{else}} renders
+//                         when the list is empty
+//   {{> partial }}        include a named template (same context)
+//   {{#extends "layout"}} layout inheritance: the rest of the
+//   {{#block "content"}}..{{/block}}
+//                         template defines named blocks; the layout
+//                         inserts them with {{yield "content"}}
+//                         ({{yield}} means the "content" block)
+//
+// Names are flat keys; a dotted name such as {{ user.name }} is
+// simply the key "user.name" in the context (there is no nested
+// object model — Ferra has no Vec<Struct>, so lists are rows of
+// flat key/value pairs; see Context below).
+//
+// Missing variables render as "" unless the engine is strict
+// (set_strict(true)), in which case they are an error. Syntax
+// errors (unclosed tag/block, unknown partial/layout, stray
+// closing tag) are always Err with a message naming the problem.
+
+pub struct Context {
+    vars: HashMap<String, String>,
+    // List rows in flat columns: one entry per (row, key) pair.
+    // A scalar item is a row whose only key is "this".
+    row_lists: Vec<String>,
+    row_ids: Vec<i32>,
+    row_keys: Vec<String>,
+    row_vals: Vec<String>,
+    next_row: i32,
+}
+
+pub fn new_context() -> Context {
+    let row_lists: Vec<String> = Vec::new();
+    let row_ids: Vec<i32> = Vec::new();
+    let row_keys: Vec<String> = Vec::new();
+    let row_vals: Vec<String> = Vec::new();
+    return Context {
+        vars: HashMap::new(),
+        row_lists: row_lists,
+        row_ids: row_ids,
+        row_keys: row_keys,
+        row_vals: row_vals,
+        next_row: 0,
+    };
+}
+
+pub impl Context {
+    pub fn set(&mut self, key: &str, value: &str) {
+        self.vars.insert(String::from(key), String::from(value));
+    }
+
+    pub fn set_int(&mut self, key: &str, value: i32) {
+        self.vars.insert(String::from(key), value.to_string());
+    }
+
+    pub fn set_bool(&mut self, key: &str, value: bool) {
+        let text = if value {
+            "true"
+        } else {
+            "false"
+        };
+        self.vars.insert(String::from(key), String::from(text));
+    }
+
+    // Append a scalar item to a list: {{#each items}}{{ this }}{{/each}}
+    pub fn push_item(&mut self, list: &str, value: &str) {
+        let id = self.next_row;
+        self.next_row += 1;
+        self.row_lists.push(String::from(list));
+        self.row_ids.push(id);
+        self.row_keys.push(String::from("this"));
+        self.row_vals.push(String::from(value));
+    }
+
+    // Start a new row (a record) in a list, then fill it with
+    // row_set. Returns the row id (rarely needed by callers).
+    pub fn push_row(&mut self, list: &str) -> i32 {
+        let id = self.next_row;
+        self.next_row += 1;
+        // Marker entry so an empty row still counts as a row.
+        self.row_lists.push(String::from(list));
+        self.row_ids.push(id);
+        self.row_keys.push(String::from(""));
+        self.row_vals.push(String::from(""));
+        return id;
+    }
+
+    // Set a field on the most recently pushed row of `list`.
+    // Panics if the list has no row yet (a programming error,
+    // like indexing an empty Vec).
+    pub fn row_set(&mut self, list: &str, key: &str, value: &str) {
+        let mut id = -1;
+        let mut i = 0;
+        while i < self.row_lists.len() {
+            if self.row_lists[i] == list && self.row_ids[i] > id {
+                id = self.row_ids[i];
+            }
+            i += 1;
+        }
+        if id < 0 {
+            panic!("view: row_set on a list with no rows");
+        }
+        self.row_lists.push(String::from(list));
+        self.row_ids.push(id);
+        self.row_keys.push(String::from(key));
+        self.row_vals.push(String::from(value));
+    }
+
+    pub fn row_set_int(&mut self, list: &str, key: &str, value: i32) {
+        self.row_set(list, key, &value.to_string());
+    }
+
+    pub fn row_set_bool(&mut self, list: &str, key: &str, value: bool) {
+        let text = if value {
+            "true"
+        } else {
+            "false"
+        };
+        self.row_set(list, key, text);
+    }
+}
+
+pub struct Engine {
+    names: Vec<String>,
+    sources: Vec<String>,
+    strict: bool,
+}
+
+pub fn new_engine() -> Engine {
+    let names: Vec<String> = Vec::new();
+    let sources: Vec<String> = Vec::new();
+    return Engine {
+        names: names,
+        sources: sources,
+        strict: false,
+    };
+}
+
+pub impl Engine {
+    // Register (or replace) a named template: a page, a layout,
+    // or a partial — the engine does not distinguish them.
+    pub fn add_template(&mut self, name: &str, source: &str) {
+        let mut i = 0;
+        while i < self.names.len() {
+            if self.names[i] == name {
+                self.sources[i] = String::from(source);
+                return;
+            }
+            i += 1;
+        }
+        self.names.push(String::from(name));
+        self.sources.push(String::from(source));
+    }
+
+    pub fn set_strict(&mut self, strict: bool) {
+        self.strict = strict;
+    }
+
+    pub fn render(&self, name: &str, ctx: &Context) -> Result<String, String> {
+        let src = find_template(self, name)?;
+        let block_names: Vec<String> = Vec::new();
+        let block_bodies: Vec<String> = Vec::new();
+        return render_template(self, &src, ctx, -1, -1, 0, &block_names, &block_bodies);
+    }
+
+    pub fn render_str(&self, source: &str, ctx: &Context) -> Result<String, String> {
+        let block_names: Vec<String> = Vec::new();
+        let block_bodies: Vec<String> = Vec::new();
+        return render_template(self, source, ctx, -1, -1, 0, &block_names, &block_bodies);
+    }
+
+    // Convenience layout form: render `page`, then render
+    // `layout` with the page HTML available as {{{ body }}}.
+    // (The {{#extends}} form above is the general one; this is
+    // for the common single-slot layout.)
+    pub fn render_with_layout(
+        &self,
+        layout: &str,
+        page: &str,
+        ctx: &Context,
+    ) -> Result<String, String> {
+        let body = self.render(page, ctx)?;
+        let mut outer = clone_context(ctx);
+        outer.set("body", &body);
+        return self.render(layout, &outer);
+    }
+}
+
+// One-shot render without an engine (no partials/layouts).
+pub fn render(source: &str, ctx: &Context) -> Result<String, String> {
+    let engine = new_engine();
+    return engine.render_str(source, ctx);
+}
+
+pub fn escape_html(s: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == '&' {
+            out.push_str("&amp;");
+        } else if c == '<' {
+            out.push_str("&lt;");
+        } else if c == '>' {
+            out.push_str("&gt;");
+        } else if c == '"' {
+            out.push_str("&quot;");
+        } else if c == '\'' {
+            out.push_str("&#39;");
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- internals ----------
+
+fn clone_context(ctx: &Context) -> Context {
+    let mut out = new_context();
+    let keys = ctx.vars.keys();
+    for k in keys {
+        match ctx.vars.get(&k) {
+            Some(v) => {
+                out.vars.insert(k.clone(), v.clone());
+            },
+            None => {},
+        }
+    }
+    let mut i = 0;
+    while i < ctx.row_lists.len() {
+        out.row_lists.push(ctx.row_lists[i].clone());
+        out.row_ids.push(ctx.row_ids[i]);
+        out.row_keys.push(ctx.row_keys[i].clone());
+        out.row_vals.push(ctx.row_vals[i].clone());
+        i += 1;
+    }
+    out.next_row = ctx.next_row;
+    return out;
+}
+
+fn find_template(engine: &Engine, name: &str) -> Result<String, String> {
+    let mut i = 0;
+    while i < engine.names.len() {
+        if engine.names[i] == name {
+            return Ok(engine.sources[i].clone());
+        }
+        i += 1;
+    }
+    return Err(format!("view: unknown template \"{}\"", name));
+}
+
+fn substr(s: &str, start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Index of `needle` in `s` at or after `from`, or -1.
+fn find_from(s: &str, needle: &str, from: i32) -> i32 {
+    if from >= s.len() {
+        return -1;
+    }
+    let tail = substr(s, from, s.len());
+    let at = tail.find(needle);
+    if at < 0 {
+        return -1;
+    }
+    return from + at;
+}
+
+// A parsed tag: (kind, arg, tag_start, after_tag).
+// kind: 0 variable, 1 raw variable, 2 comment, 3 #if, 4 #each,
+// 5 else, 6 close (/if, /each, /block — arg is the name),
+// 7 partial, 8 #extends, 9 #block, 10 yield.
+fn parse_tag(src: &str, start: i32) -> Result<(i32, String, i32), String> {
+    // start points at "{{".
+    if start + 2 < src.len() && src[start + 2] == '{' {
+        let close = find_from(src, "}}}", start + 3);
+        if close < 0 {
+            return Err(String::from("view: unclosed {{{ tag"));
+        }
+        let inner = substr(src, start + 3, close).trim();
+        return Ok((1, inner, close + 3));
+    }
+    let close = find_from(src, "}}", start + 2);
+    if close < 0 {
+        return Err(String::from("view: unclosed {{ tag"));
+    }
+    let inner = substr(src, start + 2, close).trim();
+    let after = close + 2;
+    if inner.starts_with("!") {
+        return Ok((2, String::from(""), after));
+    }
+    if inner.starts_with("#if ") {
+        return Ok((3, substr(&inner, 4, inner.len()).trim(), after));
+    }
+    if inner.starts_with("#each ") {
+        return Ok((4, substr(&inner, 6, inner.len()).trim(), after));
+    }
+    if inner == "else" {
+        return Ok((5, String::from(""), after));
+    }
+    if inner.starts_with("/") {
+        return Ok((6, substr(&inner, 1, inner.len()).trim(), after));
+    }
+    if inner.starts_with(">") {
+        return Ok((7, substr(&inner, 1, inner.len()).trim(), after));
+    }
+    if inner.starts_with("#extends ") {
+        let arg = unquote(&substr(&inner, 9, inner.len()).trim());
+        return Ok((8, arg, after));
+    }
+    if inner.starts_with("#block ") {
+        let arg = unquote(&substr(&inner, 7, inner.len()).trim());
+        return Ok((9, arg, after));
+    }
+    if inner == "yield" {
+        return Ok((10, String::from("content"), after));
+    }
+    if inner.starts_with("yield ") {
+        let arg = unquote(&substr(&inner, 6, inner.len()).trim());
+        return Ok((10, arg, after));
+    }
+    if inner.starts_with("#") {
+        return Err(format!("view: unknown block tag \"{}\"", inner));
+    }
+    if inner.is_empty() {
+        return Err(String::from("view: empty {{ }} tag"));
+    }
+    return Ok((0, inner, after));
+}
+
+fn unquote(s: &str) -> String {
+    if s.len() >= 2 && s[0] == '"' && s[s.len() - 1] == '"' {
+        return substr(s, 1, s.len() - 1);
+    }
+    return String::from(s);
+}
+
+// Find the end of the block that starts just before `from`
+// (from = index after the opening tag). Returns
+// (else_start, else_after, close_start, after_close) where
+// else_* are -1 when there is no {{else}} at this level.
+// Nested blocks of any kind are skipped by depth counting.
+fn find_block_end(src: &str, from: i32, kind: &str) -> Result<(i32, i32, i32, i32), String> {
+    let mut depth = 1;
+    let mut pos = from;
+    let mut else_start = -1;
+    let mut else_after = -1;
+    loop {
+        let at = find_from(src, "{{", pos);
+        if at < 0 {
+            return Err(format!("view: unclosed #{} block", kind));
+        }
+        let (tag, arg, after) = parse_tag(src, at)?;
+        if tag == 3 || tag == 4 || tag == 9 {
+            depth += 1;
+        } else if tag == 6 {
+            depth -= 1;
+            if depth == 0 {
+                if arg != kind {
+                    return Err(
+                        format!(
+                            "view: #{} closed by /{}",
+                            kind,
+                            arg,
+                        ),
+                    );
+                }
+                return Ok((else_start, else_after, at, after));
+            }
+        } else if tag == 5 && depth == 1 {
+            if else_start >= 0 {
+                return Err(String::from("view: duplicate {{else}}"));
+            }
+            else_start = at;
+            else_after = after;
+        }
+        pos = after;
+    }
+}
+
+// Look up `name`: current row fields first, then top-level vars.
+// Returns (found, value).
+fn lookup(ctx: &Context, row_id: i32, name: &str) -> (bool, String) {
+    if row_id >= 0 {
+        // Last write wins, so scan to the end.
+        let mut found = false;
+        let mut value = String::from("");
+        let mut i = 0;
+        while i < ctx.row_lists.len() {
+            if ctx.row_ids[i] == row_id && ctx.row_keys[i] == name {
+                found = true;
+                value = ctx.row_vals[i].clone();
+            }
+            i += 1;
+        }
+        if found {
+            return (true, value);
+        }
+    }
+    match ctx.vars.get(name) {
+        Some(v) => {
+            return (true, v.clone());
+        },
+        None => {
+            return (false, String::from(""));
+        },
+    }
+}
+
+fn truthy(value: &str) -> bool {
+    return !value.is_empty() && value != "false" && value != "0";
+}
+
+// Distinct row ids of `list`, in insertion order.
+fn list_rows(ctx: &Context, list: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < ctx.row_lists.len() {
+        if ctx.row_lists[i] == list {
+            let id = ctx.row_ids[i];
+            let mut seen = false;
+            let mut j = 0;
+            while j < out.len() {
+                if out[j] == id {
+                    seen = true;
+                }
+                j += 1;
+            }
+            if !seen {
+                out.push(id);
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Render one template source. Handles a leading #extends by
+// extracting its #block definitions and rendering the layout.
+// row_id/index/list_len describe the enclosing #each (row_id -1
+// at top level). block_names/block_bodies are the blocks a
+// child template supplied to this layout (empty otherwise).
+fn render_template(
+    engine: &Engine,
+    src: &str,
+    ctx: &Context,
+    row_id: i32,
+    index: i32,
+    list_len: i32,
+    block_names: &Vec<String>,
+    block_bodies: &Vec<String>,
+) -> Result<String, String> {
+    let first = find_from(src, "{{", 0);
+    if first >= 0 {
+        // Only whitespace may precede #extends.
+        let before = substr(src, 0, first).trim();
+        if before.is_empty() {
+            let (tag, arg, after) = parse_tag(src, first)?;
+            if tag == 8 {
+                return render_extends(engine, src, after, &arg, ctx);
+            }
+        }
+    }
+    return render_range(
+        engine,
+        src,
+        0,
+        src.len(),
+        ctx,
+        row_id,
+        index,
+        list_len,
+        block_names,
+        block_bodies,
+    );
+}
+
+fn render_extends(
+    engine: &Engine,
+    src: &str,
+    from: i32,
+    layout: &str,
+    ctx: &Context,
+) -> Result<String, String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut bodies: Vec<String> = Vec::new();
+    let mut pos = from;
+    let mut loose = String::from("");
+    loop {
+        let at = find_from(src, "{{", pos);
+        if at < 0 {
+            loose.push_str(&substr(src, pos, src.len()));
+            break;
+        }
+        let (tag, arg, after) = parse_tag(src, at)?;
+        if tag == 9 {
+            loose.push_str(&substr(src, pos, at));
+            let (_es, _ea, close_start, after_close) = find_block_end(src, after, "block")?;
+            names.push(arg);
+            bodies.push(substr(src, after, close_start));
+            pos = after_close;
+        } else {
+            // Non-block content: keep scanning; it becomes the
+            // implicit "content" block if no explicit one exists.
+            loose.push_str(&substr(src, pos, after));
+            pos = after;
+        }
+    }
+    let mut has_content = false;
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == "content" {
+            has_content = true;
+        }
+        i += 1;
+    }
+    if !has_content && !loose.trim().is_empty() {
+        names.push(String::from("content"));
+        bodies.push(loose);
+    }
+    let layout_src = find_template(engine, layout)?;
+    return render_template(engine, &layout_src, ctx, -1, -1, 0, &names, &bodies);
+}
+
+fn render_range(
+    engine: &Engine,
+    src: &str,
+    start: i32,
+    end: i32,
+    ctx: &Context,
+    row_id: i32,
+    index: i32,
+    list_len: i32,
+    block_names: &Vec<String>,
+    block_bodies: &Vec<String>,
+) -> Result<String, String> {
+    let mut out = String::from("");
+    let mut pos = start;
+    let mut done = false;
+    while !done {
+        let at = find_from(src, "{{", pos);
+        if at < 0 || at >= end {
+            out.push_str(&substr(src, pos, end));
+            done = true;
+            break;
+        }
+        out.push_str(&substr(src, pos, at));
+        let (tag, arg, after) = parse_tag(src, at)?;
+        if after > end {
+            return Err(String::from("view: tag crosses block boundary"));
+        }
+        if tag == 2 {
+            pos = after;
+        } else if tag == 0 || tag == 1 {
+            let value = resolve_var(engine, ctx, row_id, index, list_len, &arg)?;
+            if tag == 0 {
+                out.push_str(&escape_html(&value));
+            } else {
+                out.push_str(&value);
+            }
+            pos = after;
+        } else if tag == 3 {
+            let (
+                else_start,
+                else_after,
+                close_start,
+                after_close,
+            ) = find_block_end(src, after, "if")?;
+            let (found, value) = if arg.starts_with("@") {
+                (true, resolve_var(engine, ctx, row_id, index, list_len, &arg)?)
+            } else {
+                lookup(ctx, row_id, &arg)
+            };
+            if !found && engine.strict {
+                return Err(format!("view: unknown variable \"{}\" in #if", arg));
+            }
+            if truthy(&value) {
+                let body_end = if else_start >= 0 {
+                    else_start
+                } else {
+                    close_start
+                };
+                let rendered = render_range(
+                    engine,
+                    src,
+                    after,
+                    body_end,
+                    ctx,
+                    row_id,
+                    index,
+                    list_len,
+                    block_names,
+                    block_bodies,
+                )?;
+                out.push_str(&rendered);
+            } else if else_start >= 0 {
+                let rendered = render_range(
+                    engine,
+                    src,
+                    else_after,
+                    close_start,
+                    ctx,
+                    row_id,
+                    index,
+                    list_len,
+                    block_names,
+                    block_bodies,
+                )?;
+                out.push_str(&rendered);
+            }
+            pos = after_close;
+        } else if tag == 4 {
+            let (
+                else_start,
+                else_after,
+                close_start,
+                after_close,
+            ) = find_block_end(src, after, "each")?;
+            let rows = list_rows(ctx, &arg);
+            if rows.len() == 0 {
+                if engine.strict {
+                    return Err(format!("view: unknown list \"{}\" in #each", arg));
+                }
+                if else_start >= 0 {
+                    let rendered = render_range(
+                        engine,
+                        src,
+                        else_after,
+                        close_start,
+                        ctx,
+                        row_id,
+                        index,
+                        list_len,
+                        block_names,
+                        block_bodies,
+                    )?;
+                    out.push_str(&rendered);
+                }
+            } else {
+                let body_end = if else_start >= 0 {
+                    else_start
+                } else {
+                    close_start
+                };
+                let mut i = 0;
+                while i < rows.len() {
+                    let rendered = render_range(
+                        engine,
+                        src,
+                        after,
+                        body_end,
+                        ctx,
+                        rows[i],
+                        i,
+                        rows.len(),
+                        block_names,
+                        block_bodies,
+                    )?;
+                    out.push_str(&rendered);
+                    i += 1;
+                }
+            }
+            pos = after_close;
+        } else if tag == 7 {
+            let partial = find_template(engine, &arg)?;
+            let rendered = render_template(
+                engine,
+                &partial,
+                ctx,
+                row_id,
+                index,
+                list_len,
+                block_names,
+                block_bodies,
+            )?;
+            out.push_str(&rendered);
+            pos = after;
+        } else if tag == 10 {
+            let mut body: Option<String> = None;
+            let mut i = 0;
+            while i < block_names.len() {
+                if block_names[i] == arg {
+                    body = Some(block_bodies[i].clone());
+                }
+                i += 1;
+            }
+            match body {
+                Some(b) => {
+                    let rendered = render_range(
+                        engine,
+                        &b,
+                        0,
+                        b.len(),
+                        ctx,
+                        row_id,
+                        index,
+                        list_len,
+                        block_names,
+                        block_bodies,
+                    )?;
+                    out.push_str(&rendered);
+                },
+                None => {
+                    if engine.strict {
+                        return Err(format!("view: no block \"{}\" to yield", arg));
+                    }
+                },
+            }
+            pos = after;
+        } else if tag == 5 {
+            return Err(String::from("view: {{else}} outside a block"));
+        } else if tag == 6 {
+            return Err(format!("view: stray {{{{/{}}}}}", arg));
+        } else if tag == 8 {
+            return Err(String::from("view: #extends must be the first tag"));
+        } else if tag == 9 {
+            return Err(String::from("view: #block outside #extends"));
+        } else {
+            return Err(String::from("view: internal tag error"));
+        }
+    }
+    return Ok(out);
+}
+
+fn resolve_var(
+    engine: &Engine,
+    ctx: &Context,
+    row_id: i32,
+    index: i32,
+    list_len: i32,
+    name: &str,
+) -> Result<String, String> {
+    if name == "@index" {
+        if index < 0 {
+            return Err(String::from("view: @index outside #each"));
+        }
+        return Ok(index.to_string());
+    }
+    if name == "@first" {
+        if index < 0 {
+            return Err(String::from("view: @first outside #each"));
+        }
+        return Ok(
+            String::from(
+                if index == 0 {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        );
+    }
+    if name == "@last" {
+        if index < 0 {
+            return Err(String::from("view: @last outside #each"));
+        }
+        return Ok(
+            String::from(
+                if index == list_len - 1 {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        );
+    }
+    let (found, value) = lookup(ctx, row_id, name);
+    if !found && engine.strict {
+        return Err(format!("view: unknown variable \"{}\"", name));
+    }
+    return Ok(value);
+}
+
+// ---------- tests ----------
+
+#[test]
+fn escapes_variables() {
+    let mut ctx = new_context();
+    ctx.set("name", "<script>alert(\"x\")</script>");
+    let out = render("<p>{{ name }}</p>", &ctx);
+    match out {
+        Ok(s) => {
+            assert_eq!(
+                s,
+                "<p>&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;</p>",
+            );
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn raw_variable_is_not_escaped() {
+    let mut ctx = new_context();
+    ctx.set("html", "<b>bold</b>");
+    match render("{{{ html }}}", &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "<b>bold</b>");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn missing_variable_renders_empty_unless_strict() {
+    let ctx = new_context();
+    match render("[{{ nope }}]", &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "[]");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+    let mut engine = new_engine();
+    engine.set_strict(true);
+    match engine.render_str("[{{ nope }}]", &ctx) {
+        Ok(_) => {
+            panic!("strict render should fail");
+        },
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn if_else_truthiness() {
+    let mut ctx = new_context();
+    ctx.set("admin", "true");
+    ctx.set("banned", "false");
+    let tpl = "{{#if admin}}yes{{else}}no{{/if}}/{{#if banned}}yes{{else}}no{{/if}}/{{#if missing}}yes{{else}}no{{/if}}";
+    match render(tpl, &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "yes/no/no");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn each_scalar_items_with_index() {
+    let mut ctx = new_context();
+    ctx.push_item("tags", "a");
+    ctx.push_item("tags", "<b>");
+    ctx.push_item("tags", "c");
+    let tpl = "{{#each tags}}{{ @index }}:{{ this }}{{#if @last}}!{{else}},{{/if}}{{/each}}";
+    match render(tpl, &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "0:a,1:&lt;b&gt;,2:c!");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn each_rows_read_fields_and_fall_back_to_vars() {
+    let mut ctx = new_context();
+    ctx.set("currency", "USD");
+    ctx.push_row("items");
+    ctx.row_set("items", "name", "pen");
+    ctx.row_set_int("items", "price", 3);
+    ctx.push_row("items");
+    ctx.row_set("items", "name", "book");
+    ctx.row_set_int("items", "price", 12);
+    let tpl = "{{#each items}}{{ name }}={{ price }} {{ currency }};{{/each}}";
+    match render(tpl, &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "pen=3 USD;book=12 USD;");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn each_empty_renders_else() {
+    let ctx = new_context();
+    match render("{{#each items}}x{{else}}empty{{/each}}", &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "empty");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn nested_each_and_if() {
+    let mut ctx = new_context();
+    ctx.push_row("users");
+    ctx.row_set("users", "name", "an");
+    ctx.row_set("users", "admin", "true");
+    ctx.push_row("users");
+    ctx.row_set("users", "name", "bo");
+    let tpl = "{{#each users}}{{ name }}{{#if admin}}*{{/if}} {{/each}}";
+    match render(tpl, &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "an* bo ");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn partials_and_comments() {
+    let mut engine = new_engine();
+    engine.add_template("header", "<h1>{{ title }}</h1>");
+    let mut ctx = new_context();
+    ctx.set("title", "Hi & bye");
+    match engine.render_str("{{> header }}{{! note }}<p>x</p>", &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "<h1>Hi &amp; bye</h1><p>x</p>");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn layout_with_extends_and_blocks() {
+    let mut engine = new_engine();
+    engine.add_template(
+        "layout",
+        "<html><title>{{yield \"title\"}}</title><body>{{yield}}</body></html>",
+    );
+    engine.add_template(
+        "page",
+        "{{#extends \"layout\"}}{{#block \"title\"}}{{ title }}{{/block}}{{#block \"content\"}}Hello {{ name }}{{/block}}",
+    );
+    let mut ctx = new_context();
+    ctx.set("title", "T<1>");
+    ctx.set("name", "Dat");
+    match engine.render("page", &ctx) {
+        Ok(s) => {
+            assert_eq!(
+                s,
+                "<html><title>T&lt;1&gt;</title><body>Hello Dat</body></html>",
+            );
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn layout_with_body_slot() {
+    let mut engine = new_engine();
+    engine.add_template("layout", "<main>{{{ body }}}</main>");
+    engine.add_template("page", "<p>{{ msg }}</p>");
+    let mut ctx = new_context();
+    ctx.set("msg", "<hi>");
+    match engine.render_with_layout("layout", "page", &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "<main><p>&lt;hi&gt;</p></main>");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}
+
+#[test]
+fn syntax_errors_are_reported() {
+    let ctx = new_context();
+    let bad: Vec<String> = Vec::new();
+    let mut cases = bad;
+    cases.push(String::from("{{ name "));
+    cases.push(String::from("{{#if x}}never closed"));
+    cases.push(String::from("{{/if}}"));
+    cases.push(String::from("{{#each x}}{{/if}}"));
+    cases.push(String::from("{{> missing }}"));
+    cases.push(String::from("{{#wat x}}{{/wat}}"));
+    let mut i = 0;
+    while i < cases.len() {
+        match render(&cases[i], &ctx) {
+            Ok(s) => {
+                panic!("case {} should fail, rendered {}", i, s);
+            },
+            Err(_) => {},
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn dotted_names_are_flat_keys() {
+    let mut ctx = new_context();
+    ctx.set("user.name", "An");
+    match render("{{ user.name }}", &ctx) {
+        Ok(s) => {
+            assert_eq!(s, "An");
+        },
+        Err(e) => {
+            panic!("render failed: {}", e);
+        },
+    }
+}

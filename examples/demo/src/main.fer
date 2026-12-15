@@ -1,0 +1,35 @@
+// view demo — layout inheritance, a partial, a loop, a
+// conditional, and HTML escaping, rendered to stdout.
+
+fn main() {
+    let mut engine = view::new_engine();
+    engine.add_template(
+        "layout",
+        "<html>\n<head><title>{{yield \"title\"}}</title></head>\n<body>\n{{> nav}}{{yield}}\n</body>\n</html>\n",
+    );
+    engine.add_template("nav", "<nav>ferra-view demo</nav>\n");
+    engine.add_template(
+        "page",
+        "{{#extends \"layout\"}}{{#block \"title\"}}Items{{/block}}{{#block \"content\"}}<h1>Hello {{ name }}</h1>\n<ul>\n{{#each items}}<li>{{ @index }}. {{ name }} — {{ price }}{{#if sale}} (sale!){{/if}}</li>\n{{else}}<li>nothing here</li>\n{{/each}}</ul>\n{{#if admin}}<p>admin tools</p>{{/if}}{{/block}}",
+    );
+
+    let mut ctx = view::new_context();
+    ctx.set("name", "<Dat & friends>");
+    ctx.set_bool("admin", true);
+    ctx.push_row("items");
+    ctx.row_set("items", "name", "pen");
+    ctx.row_set_int("items", "price", 3);
+    ctx.push_row("items");
+    ctx.row_set("items", "name", "book <rare>");
+    ctx.row_set_int("items", "price", 12);
+    ctx.row_set_bool("items", "sale", true);
+    match engine.render("page", &ctx) {
+        Ok(html) => {
+            print!("{}", html);
+        },
+        Err(e) => {
+            eprintln!("render failed: {}", e);
+            panic!("render failed");
+        },
+    }
+}
